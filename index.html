@@ -319,7 +319,7 @@ kbd{font-size:11px; padding:3px 7px; border-radius:8px; border:1px solid rgba(0,
 <div class="topbar">
   <div class="brand">
     <div class="t">Cold DM CRM</div>
-    <div class="s">Fix: R двигает в “Ответил” • double click больше не скроллит доску в начало</div>
+    <div class="s">Fix: добавлен этап “Отложено” • оптимизирован рендер (debounce + cache DB)</div>
   </div>
   <div class="actions">
     <button id="btnExport">Экспорт JSON</button>
@@ -388,7 +388,7 @@ kbd{font-size:11px; padding:3px 7px; border-radius:8px; border:1px solid rgba(0,
 <script>
 /** Stages */
 const STAGE_NEW = "Новый";
-const MAIN_STAGES = ["Написал","Ответил","Диалог","Заинтересовался","Купил тест","Купил пакет"];
+const MAIN_STAGES = ["Написал","Ответил","Диалог","Отложено","Созвон","Тест","Купил пакет"];
 const ARCHIVE_STAGES = ["Нет ответа","Отказ"];
 const ALL_STAGES = [STAGE_NEW, ...MAIN_STAGES, ...ARCHIVE_STAGES];
 
@@ -401,8 +401,10 @@ const DB_NAME = "cold_dm_crm_v8_bugfix";
 const DB_VER = 1;
 const STORE = "leads";
 
+let __dbPromise = null;
 function idbOpen(){
-  return new Promise((resolve,reject)=>{
+  if(__dbPromise) return __dbPromise;
+  __dbPromise = new Promise((resolve,reject)=>{
     const req = indexedDB.open(DB_NAME, DB_VER);
     req.onupgradeneeded = () => {
       const db = req.result;
@@ -576,6 +578,8 @@ document.querySelectorAll("[data-tab]").forEach(btn=>{
 
 /** Render */
 function render(){
+  const _st = contentEl.scrollTop;
+  const _sl = contentEl.scrollLeft;
   const view = filteredLeads();
   const total = leads.length;
   const due = view.filter(isDue).length;
@@ -587,6 +591,10 @@ function render(){
   else if(currentTab==="new") renderNew(view);
   else if(currentTab==="dash") renderDash(view);
   else if(currentTab==="arch") renderArch(view);
+
+  // restore scroll (prevents visual jump on re-render)
+  contentEl.scrollTop = _st;
+  contentEl.scrollLeft = _sl;
 }
 
 function renderBoard(view){
@@ -618,12 +626,12 @@ function renderDash(view){
   const total = base.length;
   const due = base.filter(isDue).length;
   const newCount = base.filter(l=>l.stage===STAGE_NEW).length;
-  const tests = base.filter(l=>l.stage==="Купил тест").length;
+  const tests = base.filter(l=>l.stage==="Тест").length;
   const packs = base.filter(l=>l.stage==="Купил пакет").length;
   const revenue = base.reduce((sum,l)=> sum + (isFinite(Number(l.check)) ? Number(l.check) : 0), 0);
 
   const wroteOrMore = base.filter(l=>[...MAIN_STAGES, ...ARCHIVE_STAGES].includes(l.stage)).length;
-  const repliedOrMore = base.filter(l=>["Ответил","Диалог","Заинтересовался","Купил тест","Купил пакет"].includes(l.stage)).length;
+  const repliedOrMore = base.filter(l=>["Ответил","Диалог","Отложено","Созвон","Тест","Купил пакет"].includes(l.stage)).length;
   const replyRate = wroteOrMore ? (repliedOrMore / wroteOrMore * 100) : 0;
   const testRate = wroteOrMore ? ((tests + packs) / wroteOrMore * 100) : 0;
 
@@ -650,7 +658,7 @@ function renderDash(view){
   const bars = document.getElementById("bars");
   for(const s of MAIN_STAGES){
     const pct = (counts[s] / max) * 100;
-    const klass = s==="Написал" ? "barMuted" : (s==="Заинтересовался" ? "barOrange" : ((s==="Купил тест"||s==="Купил пакет") ? "barGreen" : ""));
+    const klass = s==="Написал" ? "barMuted" : (s==="Созвон" ? "barOrange" : ((s==="Тест"||s==="Купил пакет") ? "barGreen" : ""));
     const row = document.createElement("div");
     row.innerHTML = `
       <div class="barTop"><span>${s}</span><span class="small">${counts[s]}</span></div>
@@ -929,8 +937,12 @@ async function setLeadStage(id, stage){
 
   lead.stage = stage;
 
+  // archive stages have no next touch
   if(ARCHIVE_STAGES.includes(stage)) lead.nextTouchAt = "";
+
+  // default scheduling rules
   if(stage==="Написал" && !lead.nextTouchAt) lead.nextTouchAt = addDaysISO(1);
+  if(stage==="Отложено" && !lead.nextTouchAt) lead.nextTouchAt = addDaysISO(14);
 
   lead.updatedAt = nowISO();
 }
@@ -1010,6 +1022,7 @@ function openLeadModal(id){
           <button class="pillBtn" id="n1">+1д</button>
           <button class="pillBtn" id="n3">+3д</button>
           <button class="pillBtn" id="n7">+7д</button>
+          <button class="pillBtn" id="n14">+14д</button>
           <button class="pillBtn" id="nClr">очистить</button>
         </div>
       </div>
@@ -1056,6 +1069,7 @@ function openLeadModal(id){
   $("n1")?.addEventListener("click", ()=> $("iNext").value = toDTLocalInput(addDaysISO(1)));
   $("n3")?.addEventListener("click", ()=> $("iNext").value = toDTLocalInput(addDaysISO(3)));
   $("n7")?.addEventListener("click", ()=> $("iNext").value = toDTLocalInput(addDaysISO(7)));
+  $("n14")?.addEventListener("click", ()=> $("iNext").value = toDTLocalInput(addDaysISO(14)));
   $("nClr")?.addEventListener("click", ()=> $("iNext").value = "");
 
   $("mTouch")?.addEventListener("click", async ()=>{
@@ -1233,8 +1247,8 @@ $("btnImport").addEventListener("click", ()=>{
       const o = {...x};
       if(!o.id) o.id = uid();
       if(o.stage==="Новый") o.stage = STAGE_NEW;
-      if(o.stage==="Оффер" || o.stage==="Созвон") o.stage="Заинтересовался";
-      if(o.stage==="Оплатил") o.stage="Купил тест";
+      if(o.stage==="Оффер") o.stage="Созвон";
+      if(o.stage==="Оплатил") o.stage="Тест";
       if(!ALL_STAGES.includes(o.stage)) o.stage = STAGE_NEW;
 
       if(!o.source) o.source = "Telegram";
@@ -1271,9 +1285,14 @@ $("btnReset").addEventListener("click", ()=>{
   qEl.value=""; fSourceEl.value=""; fOwnerEl.value=""; fDueOnlyEl.checked=false;
   render();
 });
+let __renderTimer = null;
+function scheduleRender(){
+  if(__renderTimer) cancelAnimationFrame(__renderTimer);
+  __renderTimer = requestAnimationFrame(()=>{ __renderTimer=null; render(); });
+}
 [qEl,fSourceEl,fOwnerEl,fDueOnlyEl].forEach(el=>{
-  el.addEventListener("input", render);
-  el.addEventListener("change", render);
+  el.addEventListener("input", scheduleRender);
+  el.addEventListener("change", scheduleRender);
 });
 
 /** Keyboard */
@@ -1310,7 +1329,7 @@ window.addEventListener("keydown", async (e)=>{
     if(modalOverlay.classList.contains("open")) openLeadModal(activeId);
   }
   const n = Number(e.key);
-  if(n>=1 && n<=6){
+  if(n>=1 && n<=7){
     e.preventDefault();
     await setLeadStage(activeId, MAIN_STAGES[n-1]);
     await setNextTouchIfEmpty(activeId, addDaysISO(1));
@@ -1326,8 +1345,8 @@ async function load(){
   if(!Array.isArray(leads)) leads = [];
   for(const l of leads){
     if(l.stage==="Новый") l.stage = STAGE_NEW;
-    if(l.stage==="Оффер" || l.stage==="Созвон") l.stage="Заинтересовался";
-    if(l.stage==="Оплатил") l.stage="Купил тест";
+    if(l.stage==="Оффер") l.stage="Созвон";
+    if(l.stage==="Оплатил") l.stage="Тест";
     if(!ALL_STAGES.includes(l.stage)) l.stage = STAGE_NEW;
 
     if(l.noReplyCount == null) l.noReplyCount = 0;
